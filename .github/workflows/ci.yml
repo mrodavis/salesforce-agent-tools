@@ -1,0 +1,38 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check src tests && ruff format --check src tests
+      - name: Tests (SOQL, auth, client failure handling, policy, graph, stubbed Bedrock, CLI)
+        run: pytest -q
+      - name: Eval gate (15 cases against the mock org)
+        run: python -m sfagent.evals
+      - name: Smoke test over real HTTP (mock org served by uvicorn, client credentials flow)
+        env:
+          SF_MODE: live
+          SF_LOGIN_URL: http://127.0.0.1:8787
+          SF_CLIENT_ID: mock-client-id
+          SF_CLIENT_SECRET: mock-client-secret
+          CHECKPOINT_DB: .data/smoke.sqlite
+        run: |
+          sf-agent mock-org --port 8787 &
+          for i in $(seq 1 30); do curl -fsS -o /dev/null -X POST 127.0.0.1:8787/services/oauth2/token \
+            -d grant_type=client_credentials -d client_id=mock-client-id -d client_secret=mock-client-secret && break; sleep 1; done
+          sf-agent ask "Escalate the oldest high priority open case for Pier Nine Marine" --id ci-1 --today 2026-11-26 | tee ask.txt
+          grep -q "status: awaiting_approval" ask.txt
+          sf-agent decide ci-1 approve --reviewer ci | tee decide.txt
+          grep -q "status: applied" decide.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: artifacts/eval_report_offline.json
